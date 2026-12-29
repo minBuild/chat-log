@@ -23,6 +23,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import socket
 import sys
 import time
@@ -46,6 +47,7 @@ INDEX_META = os.path.join(HERE, "index_meta.json")
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 EMBED_MODEL = os.environ.get("CHATLOG_EMBED", "bge-m3")
 LLM_MODEL = os.environ.get("CHATLOG_LLM", "qwen2.5:7b")
+ANSWER_GUARD = os.environ.get("CHATLOG_ANSWER_GUARD", "1") != "0"   # 답변 언어 검사(0 이면 끔)
 
 CHUNK_SIZE = 800        # 청크 길이(문자)
 CHUNK_OVERLAP = 150     # 청크 간 겹침(문자) — 문맥 단절 방지
@@ -388,6 +390,37 @@ def build_prompt(question: str, hits: list) -> str:
 [답변]"""
 
 
+# 한자(확장·호환 포함)와 일본어 가나. 가운뎃점(・)은 한국어 글에도 쓰여 뺀다.
+_HAN_KANA_RE = re.compile(
+    "[\u3005\u3041-\u3096\u30a1-\u30fa\u30fc-\u30ff\uff66-\uff9f"
+    "\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002fa1f]")
+_STRICT = """
+
+방금 답에 한자나 일본어 글자가 섞였다. 같은 질문에 처음부터 다시 답해라.
+한글, 숫자, 영문 고유명사만 쓴다. 한자·중국어·일본어 글자는 한 글자도 쓰지 마라.
+
+[한글로만 쓴 답변]"""
+GUARD_WARNING = "[주의] 다시 물어도 답에 한자나 일본어 글자가 섞여 있습니다."
+
+
+def _is_mixed(question: str, answer: str) -> bool:
+    """한국어 질문인데 답에 한자·가나가 섞였는가. 질문에 이미 한자·가나가 있으면 보지 않는다."""
+    return (bool(re.search("[가-힣]", question)) and not _HAN_KANA_RE.search(question)
+            and bool(_HAN_KANA_RE.search(answer)))
+
+
+def answer(question: str, hits: list) -> str:
+    """검색된 기록으로 답을 만든다. 한국어 답에 한자·가나가 섞이면 더 엄한 지시로 한 번만 다시 묻고,
+    그래도 섞이면 답 끝에 경고 한 줄을 붙인다."""
+    prompt = build_prompt(question, hits)
+    text = generate(prompt)
+    if ANSWER_GUARD and _is_mixed(question, text):
+        text = generate(prompt + _STRICT)
+        if _is_mixed(question, text):
+            text += "\n\n" + GUARD_WARNING
+    return text
+
+
 # ── ask: 질문 답변 ─────────────────────────────────────────────────
 def cmd_ask(args) -> None:
     mat, metas = load_index()
@@ -405,9 +438,8 @@ def cmd_ask(args) -> None:
               f"(최고 유사도 {max_sim:.2f} < 임계값 {args.min_sim})")
         return
 
-    prompt = build_prompt(args.question, hits)
     print(f"\n(모델: {LLM_MODEL}, 검색 청크: {len(hits)}개)\n")
-    print(generate(prompt))
+    print(answer(args.question, hits))
     print("\n── 참고한 기록 ──")
     for m, s in hits:
         print(f"  · {note_mark(m)}{m['date']} {m['file']} (유사도 {s:.2f})")

@@ -31,7 +31,7 @@ $ rag.py ask "작년에 그 캐시 TTL 왜 24시간으로 잡았더라?"
 - **개인정보 마스킹** — import 때 전화번호·이메일·주민등록번호·카드번호·계좌번호를 `[전화번호]` 같은 표시로 바꾼다.
 - **웹 UI + API** — FastAPI, 답변이 실시간으로 타이핑되는 스트리밍.
 - **측정되는 품질** — `eval.py` 로 recall@k / MRR, `--sweep` 으로 벡터/하이브리드/BM25 비교.
-- **지켜지는 코드** — pytest 103개 + ruff + mypy, GitHub Actions CI.
+- **지켜지는 코드** — pytest 114개 + ruff + mypy, GitHub Actions CI.
 
 ---
 
@@ -261,7 +261,10 @@ launchctl bootout gui/$(id -u)/com.chatlog.daily
 2. **"작년"을 엉뚱한 해로 해석한다** → LLM은 오늘이 며칠인지 모른다.
    **프롬프트에 오늘 날짜를 주입**해 상대적 시간 표현을 풀게 한다.
 3. **한국어로 물어도 다른 언어가 섞인다** → 다국어 모델의 고질병.
-   **"반드시 한국어로만" 지시**를 프롬프트에 박는다.
+   **"반드시 한국어로만" 지시**를 프롬프트에 박는다. 그래도 섞일 때가 있어서 **답을 코드로 검사**한다:
+   한국어 질문의 답에 한자나 일본어 글자가 있으면 더 엄한 지시로 한 번만 다시 묻고, 그래도 남으면
+   경고 한 줄을 붙인다(`CHATLOG_ANSWER_GUARD=0` 으로 끔). 웹 UI 의 스트리밍 답은 글자가 나오는 대로
+   보여 주므로 검사하지 않는다. 기록에 원래 한자로 적힌 이름도 걸릴 수 있다.
 
 그리고 — **export를 기다릴 필요가 없었다.** Claude Code는 이미 모든 세션을 로컬에 남기고 있었다.
 
@@ -272,7 +275,7 @@ launchctl bootout gui/$(id -u)/com.chatlog.daily
 ```bash
 .venv/bin/pip install -e ".[dev]"   # pytest, ruff, mypy, fastapi, httpx
 
-pytest          # 단위 테스트 103개 (Ollama 불필요 — 임베딩/생성을 가짜로 주입)
+pytest          # 단위 테스트 114개 (Ollama 불필요 — 임베딩/생성을 가짜로 주입)
 ruff check .    # 린트
 mypy .          # 핵심 로직(rag.py, bm25.py) 타입 체크
 ```
@@ -388,7 +391,7 @@ auto_update.sh    매일 자동 수집 스크립트 (launchd가 실행, 경로 �
 install_launchd.sh                LaunchAgent 설치 (경로 자동 치환)
 com.chatlog.daily.plist.template   LaunchAgent 템플릿
 Dockerfile · docker-compose.yml · docker-entrypoint.sh   ollama+앱 한 번에
-tests/            pytest 단위 테스트 103개 (Ollama 불필요)
+tests/            pytest 단위 테스트 114개 (Ollama 불필요)
 eval/qa.jsonl     평가용 라벨 질문 세트
 examples/         로그 포맷 예시 (평가 데이터 겸용)
 pyproject.toml    의존성 · pytest/ruff/mypy 설정
