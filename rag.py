@@ -113,25 +113,32 @@ def chunk_text(text: str) -> list[str]:
 def chunk_records(records: list[dict]) -> list[str]:
     """턴(메시지) 경계를 지키는 청킹. 문장 중간을 자르지 않아 Q&A 쌍이 함께 묶인다.
     한 메시지가 한도를 넘으면 그 메시지만 문자 분할하고, 청크 간 1메시지를 겹쳐 문맥을 잇는다."""
+    return [chunk for chunk, _ in _chunks_with_start(records)]
+
+
+def _chunks_with_start(records: list[dict]) -> list[tuple[str, int]]:
+    """chunk_records 의 본체. 청크마다 첫 메시지가 몇 번째 레코드인지 함께 준다(청크 날짜용)."""
     lines = [f"{r.get('role', '?')}: {r.get('text', '')}" for r in records]
-    chunks: list[str] = []
+    chunks: list[tuple[str, int]] = []
     cur: list[str] = []
-    cur_len = 0
-    for line in lines:
+    cur_len = start = 0
+    for i, line in enumerate(lines):
         if len(line) > CHUNK_SIZE:               # 초대형 메시지 → 문자 분할 폴백
             if cur:
-                chunks.append("\n".join(cur))
+                chunks.append(("\n".join(cur), start))
                 cur, cur_len = [], 0
-            chunks.extend(chunk_text(line))
+            chunks.extend((c, i) for c in chunk_text(line))
             continue
         if cur and cur_len + len(line) + 1 > CHUNK_SIZE:
-            chunks.append("\n".join(cur))
-            cur = cur[-1:]                       # 직전 메시지 1개 겹침
+            chunks.append(("\n".join(cur), start))
+            cur, start = cur[-1:], i - 1         # 직전 메시지 1개 겹침
             cur_len = len(cur[0]) + 1
+        if not cur:
+            start = i
         cur.append(line)
         cur_len += len(line) + 1
     if cur:
-        chunks.append("\n".join(cur))
+        chunks.append(("\n".join(cur), start))
     return chunks
 
 
@@ -142,8 +149,9 @@ def iter_log_chunks(log_dir: str | None = None) -> Iterator[tuple[str, dict]]:
         if not recs:
             continue
         head = recs[0]
-        for ci, chunk in enumerate(chunk_records(recs)):
-            yield chunk, {"file": os.path.basename(path), "date": head.get("date", ""),
+        for ci, (chunk, start) in enumerate(_chunks_with_start(recs)):
+            date = recs[start].get("date") or head.get("date", "")   # 며칠 이어진 세션 대비
+            yield chunk, {"file": os.path.basename(path), "date": date,
                           "topic": head.get("topic", ""), "source": head.get("source", ""),
                           "chunk": ci, "text": chunk}
 

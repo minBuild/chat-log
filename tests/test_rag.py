@@ -53,6 +53,25 @@ def test_chunk_records_splits_oversized_message():
     assert len(chunks) > 1 and all(len(c) <= rag.CHUNK_SIZE for c in chunks)
 
 
+def test_chunk_date_is_its_own_first_message(rag_env):
+    """며칠 이어진 세션에서 청크 날짜가 세션 첫날로 뭉개지지 않아야 한다."""
+    rag = rag_env
+    write_log(rag, "2025-01-15_long.jsonl", [
+        {"date": "2025-01-15", "topic": "t", "role": "user", "text": "가" * 500},
+        {"date": "2025-01-16", "topic": "t", "role": "assistant", "text": "나" * 500},
+        {"date": "2025-01-17", "topic": "t", "role": "user", "text": "다" * 2000},   # 문자 분할
+        {"date": "2025-01-18", "topic": "t", "role": "assistant", "text": "라" * 10},
+        {"topic": "t", "role": "user", "text": "마" * 900},                          # 날짜 없음
+    ])
+    got = [(m["text"].split(": ")[0], m["date"]) for _, m in rag.iter_log_chunks()]
+    assert got[0] == ("user", "2025-01-15")
+    # 두 번째 청크는 직전 메시지를 겹쳐 시작하므로 그 메시지의 날짜를 따른다
+    assert got[1] == ("user", "2025-01-15")
+    assert [d for _, d in got[2:5]] == ["2025-01-17"] * 3
+    assert got[-3][1] == "2025-01-18"
+    assert got[-1][1] == "2025-01-15"               # 자기 날짜가 없으면 세션 날짜
+
+
 def test_hash_is_deterministic():
     import rag
     assert rag._hash("같은 글") == rag._hash("같은 글")

@@ -12,6 +12,7 @@ import_logs : 외부 대화 데이터를 chatlog 의 logs/*.jsonl 로 변환
 사용법:
   python3 import_logs.py claude-code ~/.claude/projects                 # 전체
   python3 import_logs.py claude-code ~/.claude/projects/-Users-...-myproject
+  python3 import_logs.py claude-code ~/.claude/projects --keep-summaries  # 압축 요약도 포함
   python3 import_logs.py claude-export ~/Downloads/conversations.json
   python3 import_logs.py memory ~/.claude/projects/<proj>/memory
   python3 import_logs.py claude-export conv.json --topic caching   # 주제 강제 지정
@@ -19,6 +20,7 @@ import_logs : 외부 대화 데이터를 chatlog 의 logs/*.jsonl 로 변환
 변환 후 'python3 rag.py ingest' 로 인덱스를 갱신하면 된다.
 """
 import argparse
+import datetime
 import glob
 import json
 import os
@@ -154,8 +156,28 @@ def _cc_assistant_text(content):
     return ""
 
 
-def _cc_parse_session(path):
-    """세션 jsonl → (title, topic, [records]). 도구 노이즈는 버린다."""
+def _cc_local_date(ts):
+    """UTC 타임스탬프('...Z') → 이 PC 의 현지 날짜(YYYY-MM-DD).
+    앞 10자만 자르면 한국의 0~9시 대화가 전날로 찍힌다. 못 읽는 값은 앞 10자를 그대로 쓴다."""
+    ts = ts or ""
+    try:
+        utc = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return ts[:10]
+    return utc.astimezone().date().isoformat()
+
+
+def _cc_queued_text(o):
+    """Claude 가 일하는 도중 사람이 입력한 메시지의 본문(대기열로 들어가 attachment 로 남는다).
+    같은 자리에 남는 작업 알림·다른 에이전트의 메시지는 origin 으로 걸러 '' 를 돌려준다."""
+    a = o.get("attachment") or {}
+    if a.get("type") != "queued_command" or (a.get("origin") or {}).get("kind") != "human":
+        return ""
+    return _cc_assistant_text(a.get("prompt"))   # 문자열 또는 text 블록 목록
+
+
+def _cc_parse_session(path, keep_summaries=False):
+    """세션 jsonl → (title, topic, [records]). 도구 노이즈와 자동 압축 요약은 버린다."""
     title, cwd, recs = None, None, []
     for line in open(path, encoding="utf-8"):
         line = line.strip()
@@ -169,13 +191,17 @@ def _cc_parse_session(path):
         if t == "ai-title":
             title = o.get("aiTitle") or title
             continue
+        if t == "attachment" and (queued := _cc_queued_text(o)):
+            t, o = "user", {**o, "message": {"content": queued}}
         if t not in ("user", "assistant"):
             continue
         m = o.get("message")
         if not isinstance(m, dict):
             continue
         cwd = cwd or o.get("cwd")
-        ts = (o.get("timestamp") or "")[:10]
+        if o.get("isCompactSummary") and not keep_summaries:
+            continue                             # 컨텍스트 압축 때 자동 삽입된 요약(대화 아님)
+        ts = _cc_local_date(o.get("timestamp"))
         content = m.get("content")
         if t == "user":
             if not isinstance(content, str):     # list = tool_result → 노이즈
@@ -191,7 +217,7 @@ def _cc_parse_session(path):
     return title, topic, recs
 
 
-def import_claude_code(path, topic_override, prune=False, do_redact=True):
+def import_claude_code(path, topic_override, prune=False, do_redact=True, keep_summaries=False):
     if os.path.isdir(path):
         files = sorted(glob.glob(os.path.join(path, "**", "*.jsonl"), recursive=True))
     else:
@@ -201,7 +227,7 @@ def import_claude_code(path, topic_override, prune=False, do_redact=True):
         return
     written, skipped = set(), 0
     for fp in files:
-        title, topic, recs = _cc_parse_session(fp)
+        title, topic, recs = _cc_parse_session(fp, keep_summaries)
         if len(recs) < 2:                        # 실질 대화 없는 세션 스킵
             skipped += 1
             continue
@@ -257,11 +283,14 @@ def main():
         if name == "claude-code":
             sp.add_argument("--prune", action="store_true",
                             help="원본에서 사라진 세션의 로그도 삭제(삭제 동기화)")
+            sp.add_argument("--keep-summaries", action="store_true",
+                            help="컨텍스트 압축 때 자동으로 끼어든 요약도 포함 (기본은 제외)")
     args = p.parse_args()
     os.makedirs(LOG_DIR, exist_ok=True)
     do_redact = not args.no_redact
     if args.cmd == "claude-code":
-        import_claude_code(args.path, args.topic, prune=args.prune, do_redact=do_redact)
+        import_claude_code(args.path, args.topic, prune=args.prune, do_redact=do_redact,
+                           keep_summaries=args.keep_summaries)
     elif args.cmd == "claude-export":
         import_claude_export(args.path, args.topic, do_redact=do_redact)
     else:
