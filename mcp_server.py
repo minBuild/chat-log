@@ -102,7 +102,7 @@ def ask_chatlog(question: str, k: int = rag.TOP_K, alpha: float = rag.VEC_WEIGHT
         hits, note = _run_search(question, k, alpha, topic, since, until)
         if hits is None:
             return note
-        answer = rag.generate(rag.build_prompt(question, hits))
+        answer = rag.answer(question, hits)
     except rag.OllamaError as e:
         return f"[오류] {e}"
     sources = "\n".join(f"  · {rag.note_mark(m)}{m['date']} {m['file']} (유사도 {s:.2f})"

@@ -12,6 +12,7 @@ import_logs : 외부 대화 데이터를 chatlog 의 logs/*.jsonl 로 변환
 사용법:
   python3 import_logs.py claude-code ~/.claude/projects                 # 전체
   python3 import_logs.py claude-code ~/.claude/projects/-Users-...-myproject
+  python3 import_logs.py claude-code ~/.claude/projects --keep-summaries  # 압축 요약도 포함
   python3 import_logs.py claude-export ~/Downloads/conversations.json
   python3 import_logs.py memory ~/.claude/projects/<proj>/memory
   python3 import_logs.py claude-export conv.json --topic caching   # 주제 강제 지정
@@ -19,27 +20,38 @@ import_logs : 외부 대화 데이터를 chatlog 의 logs/*.jsonl 로 변환
 변환 후 'python3 rag.py ingest' 로 인덱스를 갱신하면 된다.
 """
 import argparse
+import datetime
 import glob
 import json
 import os
 import re
+from collections import Counter
 
-from redact import redact_text
+from redact import mask_personal, redact_text
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR = os.path.join(HERE, "logs")
 
 
 _MASKED = {"n": 0}
+_PERSONAL: Counter[str] = Counter()
 
 
-def _clean(text, do_redact=True):
-    """저장 직전에 비밀값(토큰·키·비밀번호)을 마스킹한다. --no-redact 로 끌 수 있다."""
-    if not do_redact:
-        return text
-    text, n = redact_text(text)
-    _MASKED["n"] += n
+def _clean(text, do_redact=True, do_personal=True):
+    """저장 직전에 비밀값(토큰·키·비밀번호)과 개인정보(전화번호·이메일 등)를 마스킹한다.
+    각각 --no-redact, --no-mask-personal 로 끌 수 있다."""
+    if do_redact:
+        text, n = redact_text(text)
+        _MASKED["n"] += n
+    if do_personal:
+        text, found = mask_personal(text)
+        _PERSONAL.update(found)
     return text
+
+
+def _clean_title(title, do_personal=True):
+    """파일명·주제로 쓰는 제목의 개인정보를 가린다(본문과 겹치므로 건수에는 넣지 않는다)."""
+    return mask_personal(title)[0] if do_personal else title
 
 
 def slugify(s, maxlen=30):
@@ -70,7 +82,7 @@ def msg_text(m):
 
 
 # ── claude.ai export ───────────────────────────────────────────────
-def import_claude_export(path, topic_override, do_redact=True):
+def import_claude_export(path, topic_override, do_redact=True, do_personal=True):
     with open(path, encoding="utf-8") as f:
         convs = json.load(f)
     if isinstance(convs, dict):           # 단일 대화로 내보낸 경우 대비
@@ -82,7 +94,7 @@ def import_claude_export(path, topic_override, do_redact=True):
         if not msgs:
             continue
         date = (c.get("created_at") or "")[:10] or "0000-00-00"
-        title = c.get("name") or "untitled"
+        title = _clean_title(c.get("name") or "untitled", do_personal)
         topic = topic_override or slugify(title, 20)
         out = unique_path(date, slugify(title))
         with open(out, "w", encoding="utf-8") as f:
@@ -96,7 +108,7 @@ def import_claude_export(path, topic_override, do_redact=True):
                     "source": "claude",
                     "topic": topic,
                     "role": role,
-                    "text": _clean(text, do_redact),
+                    "text": _clean(text, do_redact, do_personal),
                 }, ensure_ascii=False) + "\n")
         written += 1
         print(f"  ✓ {os.path.basename(out)}  ({len(msgs)} 메시지)")
@@ -117,7 +129,7 @@ def parse_frontmatter(raw):
     return meta, body.strip()
 
 
-def import_memory(path, topic_override, do_redact=True):
+def import_memory(path, topic_override, do_redact=True, do_personal=True):
     files = sorted(glob.glob(os.path.join(path, "*.md")))
     files = [f for f in files if os.path.basename(f) != "MEMORY.md"]
     if not files:
@@ -130,14 +142,15 @@ def import_memory(path, topic_override, do_redact=True):
         name = meta.get("name") or os.path.splitext(os.path.basename(fp))[0]
         date = __import__("datetime").date.fromtimestamp(os.path.getmtime(fp)).isoformat()
         desc = meta.get("description", "")
-        out = unique_path(date, slugify("memory-" + name))
+        out = unique_path(date, slugify("memory-" + _clean_title(name, do_personal)))
         with open(out, "w", encoding="utf-8") as f:
             f.write(json.dumps({
                 "date": date,
                 "source": "claude-memory",
                 "topic": topic_override or meta.get("type", "memory"),
                 "role": "memory",
-                "text": _clean((desc + "\n" + body).strip() if desc else body, do_redact),
+                "text": _clean((desc + "\n" + body).strip() if desc else body,
+                               do_redact, do_personal),
             }, ensure_ascii=False) + "\n")
         written += 1
         print(f"  ✓ {os.path.basename(out)}")
@@ -154,8 +167,28 @@ def _cc_assistant_text(content):
     return ""
 
 
-def _cc_parse_session(path):
-    """세션 jsonl → (title, topic, [records]). 도구 노이즈는 버린다."""
+def _cc_local_date(ts):
+    """UTC 타임스탬프('...Z') → 이 PC 의 현지 날짜(YYYY-MM-DD).
+    앞 10자만 자르면 한국의 0~9시 대화가 전날로 찍힌다. 못 읽는 값은 앞 10자를 그대로 쓴다."""
+    ts = ts or ""
+    try:
+        utc = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return ts[:10]
+    return utc.astimezone().date().isoformat()
+
+
+def _cc_queued_text(o):
+    """Claude 가 일하는 도중 사람이 입력한 메시지의 본문(대기열로 들어가 attachment 로 남는다).
+    같은 자리에 남는 작업 알림·다른 에이전트의 메시지는 origin 으로 걸러 '' 를 돌려준다."""
+    a = o.get("attachment") or {}
+    if a.get("type") != "queued_command" or (a.get("origin") or {}).get("kind") != "human":
+        return ""
+    return _cc_assistant_text(a.get("prompt"))   # 문자열 또는 text 블록 목록
+
+
+def _cc_parse_session(path, keep_summaries=False):
+    """세션 jsonl → (title, topic, [records]). 도구 노이즈와 자동 압축 요약은 버린다."""
     title, cwd, recs = None, None, []
     for line in open(path, encoding="utf-8"):
         line = line.strip()
@@ -169,13 +202,17 @@ def _cc_parse_session(path):
         if t == "ai-title":
             title = o.get("aiTitle") or title
             continue
+        if t == "attachment" and (queued := _cc_queued_text(o)):
+            t, o = "user", {**o, "message": {"content": queued}}
         if t not in ("user", "assistant"):
             continue
         m = o.get("message")
         if not isinstance(m, dict):
             continue
         cwd = cwd or o.get("cwd")
-        ts = (o.get("timestamp") or "")[:10]
+        if o.get("isCompactSummary") and not keep_summaries:
+            continue                             # 컨텍스트 압축 때 자동 삽입된 요약(대화 아님)
+        ts = _cc_local_date(o.get("timestamp"))
         content = m.get("content")
         if t == "user":
             if not isinstance(content, str):     # list = tool_result → 노이즈
@@ -191,7 +228,8 @@ def _cc_parse_session(path):
     return title, topic, recs
 
 
-def import_claude_code(path, topic_override, prune=False, do_redact=True):
+def import_claude_code(path, topic_override, prune=False, do_redact=True, keep_summaries=False,
+                       do_personal=True):
     if os.path.isdir(path):
         files = sorted(glob.glob(os.path.join(path, "**", "*.jsonl"), recursive=True))
     else:
@@ -201,12 +239,12 @@ def import_claude_code(path, topic_override, prune=False, do_redact=True):
         return
     written, skipped = set(), 0
     for fp in files:
-        title, topic, recs = _cc_parse_session(fp)
+        title, topic, recs = _cc_parse_session(fp, keep_summaries)
         if len(recs) < 2:                        # 실질 대화 없는 세션 스킵
             skipped += 1
             continue
         date = recs[0]["date"] or "0000-00-00"
-        title = title or recs[0]["text"][:20]
+        title = _clean_title(title or recs[0]["text"], do_personal)[:None if title else 20]
         # 세션 id(전체 uuid) 기반 고정 파일명 → 매일 재실행 시 같은 세션을 덮어씀(멱등)
         sessid = os.path.splitext(os.path.basename(fp))[0]
         name = f"{date}_{slugify(title)}__{sessid}.jsonl"
@@ -217,7 +255,7 @@ def import_claude_code(path, topic_override, prune=False, do_redact=True):
                     "source": "claude-code",
                     "topic": topic_override or topic,
                     "role": r["role"],
-                    "text": _clean(r["text"], do_redact),
+                    "text": _clean(r["text"], do_redact, do_personal),
                 }, ensure_ascii=False) + "\n")
         written.add(name)
     print(f"\n{len(written)} 개 세션 변환, {skipped} 개 스킵(대화 없음) → logs/")
@@ -254,20 +292,28 @@ def main():
         sp.add_argument("--topic", help="모든 레코드의 topic 을 이 값으로 강제")
         sp.add_argument("--no-redact", action="store_true",
                         help="비밀값(토큰·키·비밀번호) 마스킹 끄기 (기본은 켜짐)")
+        sp.add_argument("--no-mask-personal", action="store_true",
+                        help="개인정보(전화·이메일·주민·카드·계좌번호) 마스킹 끄기 (기본은 켜짐)")
         if name == "claude-code":
             sp.add_argument("--prune", action="store_true",
                             help="원본에서 사라진 세션의 로그도 삭제(삭제 동기화)")
+            sp.add_argument("--keep-summaries", action="store_true",
+                            help="컨텍스트 압축 때 자동으로 끼어든 요약도 포함 (기본은 제외)")
     args = p.parse_args()
     os.makedirs(LOG_DIR, exist_ok=True)
-    do_redact = not args.no_redact
+    do_redact, do_personal = not args.no_redact, not args.no_mask_personal
     if args.cmd == "claude-code":
-        import_claude_code(args.path, args.topic, prune=args.prune, do_redact=do_redact)
+        import_claude_code(args.path, args.topic, prune=args.prune, do_redact=do_redact,
+                           keep_summaries=args.keep_summaries, do_personal=do_personal)
     elif args.cmd == "claude-export":
-        import_claude_export(args.path, args.topic, do_redact=do_redact)
+        import_claude_export(args.path, args.topic, do_redact=do_redact, do_personal=do_personal)
     else:
-        import_memory(args.path, args.topic, do_redact=do_redact)
+        import_memory(args.path, args.topic, do_redact=do_redact, do_personal=do_personal)
     if _MASKED["n"]:
         print(f"  비밀값 마스킹: {_MASKED['n']}건 → [REDACTED:...] 로 대체 (끄려면 --no-redact)")
+    if _PERSONAL:
+        kinds = ", ".join(f"{k} {n}건" for k, n in _PERSONAL.most_common())
+        print(f"  개인정보 마스킹: {kinds} → [종류] 로 대체 (끄려면 --no-mask-personal)")
 
 
 if __name__ == "__main__":

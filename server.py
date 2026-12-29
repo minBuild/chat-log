@@ -83,7 +83,7 @@ def ask(req: AskReq):
     if not hits:
         return {"answer": None, "sources": [], "note": note}
     try:
-        answer = rag.generate(rag.build_prompt(req.question, hits)) if req.generate else None
+        answer = rag.answer(req.question, hits) if req.generate else None
     except rag.OllamaError as e:
         return JSONResponse({"error": str(e)}, status_code=503)
     return {"answer": answer, "sources": sources, "note": None}

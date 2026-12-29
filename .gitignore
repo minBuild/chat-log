@@ -6,6 +6,7 @@ __pycache__/
 .mypy_cache/
 *.egg-info/
 index.npz
+index.partial*.npz
 index_meta.json
 auto_update.log
 # 실제 대화 로그는 커밋 금지 (개인/업무 데이터)

@@ -18,11 +18,17 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import functools
 import glob
 import hashlib
 import json
 import os
+import re
+import socket
 import sys
+import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 
@@ -41,12 +47,19 @@ INDEX_META = os.path.join(HERE, "index_meta.json")
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 EMBED_MODEL = os.environ.get("CHATLOG_EMBED", "bge-m3")
 LLM_MODEL = os.environ.get("CHATLOG_LLM", "qwen2.5:7b")
+ANSWER_GUARD = os.environ.get("CHATLOG_ANSWER_GUARD", "1") != "0"   # 답변 언어 검사(0 이면 끔)
+# 답변 길이 상한(토큰). 모델이 같은 말을 되풀이하며 끝내지 않을 때가 있다. 실제 답은 최대 233,
+# 프롬프트는 최대 3,576 이어서 512 면 Ollama 기본 문맥 4,096 안에 든다.
+MAX_TOKENS = int(os.environ.get("CHATLOG_MAX_TOKENS", "512"))
+TIMEOUT = int(os.environ.get("CHATLOG_TIMEOUT", "300"))   # Ollama 응답을 기다리는 시간(초)
 
 CHUNK_SIZE = 800        # 청크 길이(문자)
 CHUNK_OVERLAP = 150     # 청크 간 겹침(문자) — 문맥 단절 방지
 TOP_K = 6               # 검색 시 가져올 청크 수
 MIN_SIM = 0.45          # 이 (벡터) 유사도 미만 청크는 버림 — 무관한 기록의 오염 방지
 VEC_WEIGHT = 0.5        # 하이브리드 가중치 α: 1=순수 벡터, 0=순수 BM25, 0.5=반반
+RETRIES = 8             # Ollama 일시 오류(연결 끊김·HTTP 5xx) 재시도 상한 — 대기 합계 약 21초
+CHECKPOINT_EVERY = 500  # ingest 중 새 임베딩을 이만큼 모을 때마다 중간 저장
 
 
 # ── Ollama 호출 (stdlib 만 사용) ────────────────────────────────────
@@ -54,20 +67,64 @@ class OllamaError(RuntimeError):
     """Ollama 서버에 닿지 못하거나 응답이 비정상일 때. (CLI는 메시지 출력 후 종료, 서버는 503)"""
 
 
+class OllamaTimeout(OllamaError):
+    """연결은 됐지만 TIMEOUT 초 안에 응답이 오지 않았을 때."""
+
+
+def _failure(e: OSError) -> OllamaError:
+    if isinstance(getattr(e, "reason", e), TimeoutError):
+        return OllamaTimeout(f"모델이 {TIMEOUT}초 안에 답하지 않아 멈췄습니다 "
+                             "(CHATLOG_TIMEOUT 으로 조절).")
+    return OllamaError(f"Ollama 연결 실패 ({OLLAMA_URL}). 'ollama serve' 가 떠 있나요? — {e}")
+
+
+_RETRIED = {"n": 0}
+
+
+@functools.lru_cache(maxsize=1)
+def _base_url() -> str:
+    """OLLAMA_URL 이 localhost 면 실제로 접속되는 주소를 한 번만 찾아 재사용한다.
+    Windows 는 ::1 부터 시도해서, Ollama 가 127.0.0.1 에만 떠 있으면 연결마다 2초씩 잃는다."""
+    url = urllib.parse.urlsplit(OLLAMA_URL)
+    if url.hostname != "localhost" or not url.port:
+        return OLLAMA_URL
+    with socket.create_connection((url.hostname, url.port), timeout=300) as s:
+        ip = s.getpeername()[0]
+    host = f"[{ip}]" if ":" in ip else ip
+    return url._replace(netloc=f"{host}:{url.port}").geturl()
+
+
+def _is_transient(e: OSError) -> bool:
+    """다시 시도할 만한 오류인가. 서버가 꺼져 있음(연결 거부)·시간 초과·4xx 는 바로 알린다."""
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code >= 500
+    cause = getattr(e, "reason", e)
+    return (isinstance(cause, OSError)
+            and not isinstance(cause, (ConnectionRefusedError, TimeoutError, socket.gaierror)))
+
+
 def _request(path: str, payload: dict) -> urllib.request.Request:
     return urllib.request.Request(
-        OLLAMA_URL + path,
+        (_base_url() if os.name == "nt" else OLLAMA_URL) + path,
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
 
 
 def _post(path: str, payload: dict) -> dict:
-    try:
-        with urllib.request.urlopen(_request(path, payload), timeout=300) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.URLError as e:
-        raise OllamaError(f"Ollama 연결 실패 ({OLLAMA_URL}). 'ollama serve' 가 떠 있나요? — {e}")
+    attempt = 0
+    while True:
+        try:
+            with urllib.request.urlopen(_request(path, payload), timeout=TIMEOUT) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except OSError as e:                     # URLError·HTTPError·연결 끊김이 모두 OSError
+            if not isinstance(e, urllib.error.HTTPError):
+                _base_url.cache_clear()          # 서버가 다른 주소로 다시 떴을 수 있다
+            if attempt == RETRIES or not _is_transient(e):
+                raise _failure(e)
+        time.sleep(min(0.2 * 2 ** attempt, 5))
+        attempt += 1
+        _RETRIED["n"] += 1
 
 
 def embed(text: str) -> np.ndarray:
@@ -77,16 +134,27 @@ def embed(text: str) -> np.ndarray:
     return v / n if n else v          # 정규화 → 내적이 곧 코사인 유사도
 
 
+def _payload(prompt: str, stream: bool) -> dict:
+    return {"model": LLM_MODEL, "prompt": prompt, "stream": stream,
+            "options": {"num_predict": MAX_TOKENS}}
+
+
+def _cut_notice(out: dict) -> str:
+    """길이 상한에 걸려 끊긴 답이면 붙일 안내 한 줄."""
+    return (f"\n\n[주의] 답이 길어 {MAX_TOKENS}토큰에서 잘랐습니다 (CHATLOG_MAX_TOKENS 로 조절)."
+            if out.get("done_reason") == "length" else "")
+
+
 def generate(prompt: str) -> str:
-    out = _post("/api/generate", {"model": LLM_MODEL, "prompt": prompt, "stream": False})
-    return out["response"].strip()
+    out = _post("/api/generate", _payload(prompt, stream=False))
+    return out["response"].strip() + _cut_notice(out)
 
 
 def generate_stream(prompt: str) -> Iterator[str]:
     """답변 토큰을 스트리밍으로 yield (웹 UI 실시간 타이핑용)."""
-    payload = {"model": LLM_MODEL, "prompt": prompt, "stream": True}
+    payload = _payload(prompt, stream=True)
     try:
-        with urllib.request.urlopen(_request("/api/generate", payload), timeout=300) as resp:
+        with urllib.request.urlopen(_request("/api/generate", payload), timeout=TIMEOUT) as resp:
             for raw in resp:
                 raw = raw.strip()
                 if not raw:
@@ -95,9 +163,11 @@ def generate_stream(prompt: str) -> Iterator[str]:
                 if obj.get("response"):
                     yield obj["response"]
                 if obj.get("done"):
+                    if notice := _cut_notice(obj):
+                        yield notice
                     break
-    except urllib.error.URLError as e:
-        raise OllamaError(f"Ollama 연결 실패 ({OLLAMA_URL}) — {e}")
+    except OSError as e:
+        raise _failure(e)
 
 
 # ── 청킹 ───────────────────────────────────────────────────────────
@@ -113,25 +183,32 @@ def chunk_text(text: str) -> list[str]:
 def chunk_records(records: list[dict]) -> list[str]:
     """턴(메시지) 경계를 지키는 청킹. 문장 중간을 자르지 않아 Q&A 쌍이 함께 묶인다.
     한 메시지가 한도를 넘으면 그 메시지만 문자 분할하고, 청크 간 1메시지를 겹쳐 문맥을 잇는다."""
+    return [chunk for chunk, _ in _chunks_with_start(records)]
+
+
+def _chunks_with_start(records: list[dict]) -> list[tuple[str, int]]:
+    """chunk_records 의 본체. 청크마다 첫 메시지가 몇 번째 레코드인지 함께 준다(청크 날짜용)."""
     lines = [f"{r.get('role', '?')}: {r.get('text', '')}" for r in records]
-    chunks: list[str] = []
+    chunks: list[tuple[str, int]] = []
     cur: list[str] = []
-    cur_len = 0
-    for line in lines:
+    cur_len = start = 0
+    for i, line in enumerate(lines):
         if len(line) > CHUNK_SIZE:               # 초대형 메시지 → 문자 분할 폴백
             if cur:
-                chunks.append("\n".join(cur))
+                chunks.append(("\n".join(cur), start))
                 cur, cur_len = [], 0
-            chunks.extend(chunk_text(line))
+            chunks.extend((c, i) for c in chunk_text(line))
             continue
         if cur and cur_len + len(line) + 1 > CHUNK_SIZE:
-            chunks.append("\n".join(cur))
-            cur = cur[-1:]                       # 직전 메시지 1개 겹침
+            chunks.append(("\n".join(cur), start))
+            cur, start = cur[-1:], i - 1         # 직전 메시지 1개 겹침
             cur_len = len(cur[0]) + 1
+        if not cur:
+            start = i
         cur.append(line)
         cur_len += len(line) + 1
     if cur:
-        chunks.append("\n".join(cur))
+        chunks.append(("\n".join(cur), start))
     return chunks
 
 
@@ -142,8 +219,9 @@ def iter_log_chunks(log_dir: str | None = None) -> Iterator[tuple[str, dict]]:
         if not recs:
             continue
         head = recs[0]
-        for ci, chunk in enumerate(chunk_records(recs)):
-            yield chunk, {"file": os.path.basename(path), "date": head.get("date", ""),
+        for ci, (chunk, start) in enumerate(_chunks_with_start(recs)):
+            date = recs[start].get("date") or head.get("date", "")   # 며칠 이어진 세션 대비
+            yield chunk, {"file": os.path.basename(path), "date": date,
                           "topic": head.get("topic", ""), "source": head.get("source", ""),
                           "chunk": ci, "text": chunk}
 
@@ -180,6 +258,25 @@ def _load_cache() -> dict:
     return {_hash(m["text"]): old[i] for i, m in enumerate(metas)}
 
 
+def _partial_path() -> str:
+    """ingest 중간 저장 파일. 검색용 인덱스와 분리해, 끊겨도 기존 인덱스는 그대로 쓸 수 있다."""
+    return os.path.splitext(INDEX_NPZ)[0] + ".partial.npz"      # index.partial.npz
+
+
+def _save_partial(fresh: dict) -> None:
+    tmp = _partial_path().replace(".npz", "-tmp.npz")
+    np.savez(tmp, hashes=np.array(list(fresh)), embeddings=np.vstack(list(fresh.values())))
+    os.replace(tmp, _partial_path())             # 쓰다가 끊겨도 직전 저장본이 남는다
+
+
+def _load_partial() -> dict:
+    """지난 ingest 가 끊겼다면 그때까지의 {청크 해시: 벡터}."""
+    if not os.path.exists(_partial_path()):
+        return {}
+    with np.load(_partial_path()) as z:
+        return dict(zip(z["hashes"].tolist(), z["embeddings"]))
+
+
 def _hash(text: str) -> str:
     return hashlib.sha1(text.encode("utf-8")).hexdigest()
 
@@ -189,7 +286,9 @@ def cmd_ingest(_args) -> None:
     if not pairs:
         sys.exit(f"[오류] {LOG_DIR} 에 *.jsonl 로그도, 결론 메모도 없습니다.")
 
-    cache = _load_cache()
+    _RETRIED["n"] = 0
+    fresh = _load_partial()                      # 중간 저장본에서 이어서 한다
+    cache = {**_load_cache(), **fresh}
     vectors, metas = [], []
     reused = embedded = duplicates = 0
     seen: set[str] = set()
@@ -205,6 +304,9 @@ def cmd_ingest(_args) -> None:
         else:                                    # 새로/바뀐 청크만 임베딩
             vectors.append(embed(chunk))
             embedded += 1
+            fresh[h] = vectors[-1]
+            if embedded % CHECKPOINT_EVERY == 0:
+                _save_partial(fresh)
         metas.append(meta)
 
     nfiles = len({m["file"] for m in metas})
@@ -213,6 +315,10 @@ def cmd_ingest(_args) -> None:
     np.savez(INDEX_NPZ, embeddings=mat)
     with open(INDEX_META, "w", encoding="utf-8") as f:
         json.dump(metas, f, ensure_ascii=False)
+    if os.path.exists(_partial_path()):
+        os.remove(_partial_path())
+    if _RETRIED["n"]:
+        print(f"  Ollama 일시 오류 재시도: {_RETRIED['n']}회")
     print(f"\n인덱스 생성 완료: {len(metas)} 청크 "
           f"(신규 임베딩 {embedded}, 재사용 {reused}, 중복 제거 {duplicates}), 차원 {mat.shape[1]}")
 
@@ -311,6 +417,37 @@ def build_prompt(question: str, hits: list) -> str:
 [답변]"""
 
 
+# 한자(확장·호환 포함)와 일본어 가나. 가운뎃점(・)은 한국어 글에도 쓰여 뺀다.
+_HAN_KANA_RE = re.compile(
+    "[\u3005\u3041-\u3096\u30a1-\u30fa\u30fc-\u30ff\uff66-\uff9f"
+    "\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002fa1f]")
+_STRICT = """
+
+방금 답에 한자나 일본어 글자가 섞였다. 같은 질문에 처음부터 다시 답해라.
+한글, 숫자, 영문 고유명사만 쓴다. 한자·중국어·일본어 글자는 한 글자도 쓰지 마라.
+
+[한글로만 쓴 답변]"""
+GUARD_WARNING = "[주의] 다시 물어도 답에 한자나 일본어 글자가 섞여 있습니다."
+
+
+def _is_mixed(question: str, answer: str) -> bool:
+    """한국어 질문인데 답에 한자·가나가 섞였는가. 질문에 이미 한자·가나가 있으면 보지 않는다."""
+    return (bool(re.search("[가-힣]", question)) and not _HAN_KANA_RE.search(question)
+            and bool(_HAN_KANA_RE.search(answer)))
+
+
+def answer(question: str, hits: list) -> str:
+    """검색된 기록으로 답을 만든다. 한국어 답에 한자·가나가 섞이면 더 엄한 지시로 한 번만 다시 묻고,
+    그래도 섞이면 답 끝에 경고 한 줄을 붙인다."""
+    prompt = build_prompt(question, hits)
+    text = generate(prompt)
+    if ANSWER_GUARD and _is_mixed(question, text):
+        text = generate(prompt + _STRICT)
+        if _is_mixed(question, text):
+            text += "\n\n" + GUARD_WARNING
+    return text
+
+
 # ── ask: 질문 답변 ─────────────────────────────────────────────────
 def cmd_ask(args) -> None:
     mat, metas = load_index()
@@ -328,12 +465,18 @@ def cmd_ask(args) -> None:
               f"(최고 유사도 {max_sim:.2f} < 임계값 {args.min_sim})")
         return
 
-    prompt = build_prompt(args.question, hits)
     print(f"\n(모델: {LLM_MODEL}, 검색 청크: {len(hits)}개)\n")
-    print(generate(prompt))
+    timed_out = None
+    try:
+        print(answer(args.question, hits))
+    except OllamaTimeout as e:                   # 답은 못 받았어도 찾은 기록은 보여 준다
+        timed_out = e
+        print("(답을 받지 못했습니다. 찾은 기록은 아래와 같습니다.)")
     print("\n── 참고한 기록 ──")
     for m, s in hits:
         print(f"  · {note_mark(m)}{m['date']} {m['file']} (유사도 {s:.2f})")
+    if timed_out:
+        raise timed_out
 
 
 # ── 엔트리포인트 ───────────────────────────────────────────────────
