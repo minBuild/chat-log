@@ -48,6 +48,10 @@ OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 EMBED_MODEL = os.environ.get("CHATLOG_EMBED", "bge-m3")
 LLM_MODEL = os.environ.get("CHATLOG_LLM", "qwen2.5:7b")
 ANSWER_GUARD = os.environ.get("CHATLOG_ANSWER_GUARD", "1") != "0"   # 답변 언어 검사(0 이면 끔)
+# 답변 길이 상한(토큰). 모델이 같은 말을 되풀이하며 끝내지 않을 때가 있다. 실제 답은 최대 233,
+# 프롬프트는 최대 3,576 이어서 512 면 Ollama 기본 문맥 4,096 안에 든다.
+MAX_TOKENS = int(os.environ.get("CHATLOG_MAX_TOKENS", "512"))
+TIMEOUT = int(os.environ.get("CHATLOG_TIMEOUT", "300"))   # Ollama 응답을 기다리는 시간(초)
 
 CHUNK_SIZE = 800        # 청크 길이(문자)
 CHUNK_OVERLAP = 150     # 청크 간 겹침(문자) — 문맥 단절 방지
@@ -61,6 +65,17 @@ CHECKPOINT_EVERY = 500  # ingest 중 새 임베딩을 이만큼 모을 때마다
 # ── Ollama 호출 (stdlib 만 사용) ────────────────────────────────────
 class OllamaError(RuntimeError):
     """Ollama 서버에 닿지 못하거나 응답이 비정상일 때. (CLI는 메시지 출력 후 종료, 서버는 503)"""
+
+
+class OllamaTimeout(OllamaError):
+    """연결은 됐지만 TIMEOUT 초 안에 응답이 오지 않았을 때."""
+
+
+def _failure(e: OSError) -> OllamaError:
+    if isinstance(getattr(e, "reason", e), TimeoutError):
+        return OllamaTimeout(f"모델이 {TIMEOUT}초 안에 답하지 않아 멈췄습니다 "
+                             "(CHATLOG_TIMEOUT 으로 조절).")
+    return OllamaError(f"Ollama 연결 실패 ({OLLAMA_URL}). 'ollama serve' 가 떠 있나요? — {e}")
 
 
 _RETRIED = {"n": 0}
@@ -100,14 +115,13 @@ def _post(path: str, payload: dict) -> dict:
     attempt = 0
     while True:
         try:
-            with urllib.request.urlopen(_request(path, payload), timeout=300) as resp:
+            with urllib.request.urlopen(_request(path, payload), timeout=TIMEOUT) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except OSError as e:                     # URLError·HTTPError·연결 끊김이 모두 OSError
             if not isinstance(e, urllib.error.HTTPError):
                 _base_url.cache_clear()          # 서버가 다른 주소로 다시 떴을 수 있다
             if attempt == RETRIES or not _is_transient(e):
-                raise OllamaError(
-                    f"Ollama 연결 실패 ({OLLAMA_URL}). 'ollama serve' 가 떠 있나요? — {e}")
+                raise _failure(e)
         time.sleep(min(0.2 * 2 ** attempt, 5))
         attempt += 1
         _RETRIED["n"] += 1
@@ -120,16 +134,27 @@ def embed(text: str) -> np.ndarray:
     return v / n if n else v          # 정규화 → 내적이 곧 코사인 유사도
 
 
+def _payload(prompt: str, stream: bool) -> dict:
+    return {"model": LLM_MODEL, "prompt": prompt, "stream": stream,
+            "options": {"num_predict": MAX_TOKENS}}
+
+
+def _cut_notice(out: dict) -> str:
+    """길이 상한에 걸려 끊긴 답이면 붙일 안내 한 줄."""
+    return (f"\n\n[주의] 답이 길어 {MAX_TOKENS}토큰에서 잘랐습니다 (CHATLOG_MAX_TOKENS 로 조절)."
+            if out.get("done_reason") == "length" else "")
+
+
 def generate(prompt: str) -> str:
-    out = _post("/api/generate", {"model": LLM_MODEL, "prompt": prompt, "stream": False})
-    return out["response"].strip()
+    out = _post("/api/generate", _payload(prompt, stream=False))
+    return out["response"].strip() + _cut_notice(out)
 
 
 def generate_stream(prompt: str) -> Iterator[str]:
     """답변 토큰을 스트리밍으로 yield (웹 UI 실시간 타이핑용)."""
-    payload = {"model": LLM_MODEL, "prompt": prompt, "stream": True}
+    payload = _payload(prompt, stream=True)
     try:
-        with urllib.request.urlopen(_request("/api/generate", payload), timeout=300) as resp:
+        with urllib.request.urlopen(_request("/api/generate", payload), timeout=TIMEOUT) as resp:
             for raw in resp:
                 raw = raw.strip()
                 if not raw:
@@ -138,9 +163,11 @@ def generate_stream(prompt: str) -> Iterator[str]:
                 if obj.get("response"):
                     yield obj["response"]
                 if obj.get("done"):
+                    if notice := _cut_notice(obj):
+                        yield notice
                     break
     except OSError as e:
-        raise OllamaError(f"Ollama 연결 실패 ({OLLAMA_URL}) — {e}")
+        raise _failure(e)
 
 
 # ── 청킹 ───────────────────────────────────────────────────────────
@@ -439,10 +466,17 @@ def cmd_ask(args) -> None:
         return
 
     print(f"\n(모델: {LLM_MODEL}, 검색 청크: {len(hits)}개)\n")
-    print(answer(args.question, hits))
+    timed_out = None
+    try:
+        print(answer(args.question, hits))
+    except OllamaTimeout as e:                   # 답은 못 받았어도 찾은 기록은 보여 준다
+        timed_out = e
+        print("(답을 받지 못했습니다. 찾은 기록은 아래와 같습니다.)")
     print("\n── 참고한 기록 ──")
     for m, s in hits:
         print(f"  · {note_mark(m)}{m['date']} {m['file']} (유사도 {s:.2f})")
+    if timed_out:
+        raise timed_out
 
 
 # ── 엔트리포인트 ───────────────────────────────────────────────────

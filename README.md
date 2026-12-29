@@ -31,7 +31,7 @@ $ rag.py ask "작년에 그 캐시 TTL 왜 24시간으로 잡았더라?"
 - **개인정보 마스킹** — import 때 전화번호·이메일·주민등록번호·카드번호·계좌번호를 `[전화번호]` 같은 표시로 바꾼다.
 - **웹 UI + API** — FastAPI, 답변이 실시간으로 타이핑되는 스트리밍.
 - **측정되는 품질** — `eval.py` 로 recall@k / MRR, `--sweep` 으로 벡터/하이브리드/BM25 비교.
-- **지켜지는 코드** — pytest 114개 + ruff + mypy, GitHub Actions CI.
+- **지켜지는 코드** — pytest 121개 + ruff + mypy, GitHub Actions CI.
 
 ---
 
@@ -119,6 +119,10 @@ python3 -m venv .venv               # homebrew python은 PEP668로 전역설치 
 # 더 똑똑한 답이 필요할 때
 CHATLOG_LLM=qwen2.5:14b .venv/bin/python rag.py ask "..."
 ```
+
+모델이 답을 끝내지 않고 되풀이할 때가 있어서 답은 512토큰에서 자르고 한 줄로 알린다(실제 로그 질문의
+가장 긴 답은 233토큰). `CHATLOG_MAX_TOKENS` 로 바꾼다. 300초(`CHATLOG_TIMEOUT`) 안에 답이 없으면
+찾은 기록만 보여 주고 오류로 끝낸다.
 
 | 옵션 | 설명 |
 |---|---|
@@ -275,7 +279,7 @@ launchctl bootout gui/$(id -u)/com.chatlog.daily
 ```bash
 .venv/bin/pip install -e ".[dev]"   # pytest, ruff, mypy, fastapi, httpx
 
-pytest          # 단위 테스트 114개 (Ollama 불필요 — 임베딩/생성을 가짜로 주입)
+pytest          # 단위 테스트 121개 (Ollama 불필요 — 임베딩/생성을 가짜로 주입)
 ruff check .    # 린트
 mypy .          # 핵심 로직(rag.py, bm25.py) 타입 체크
 ```
@@ -391,7 +395,7 @@ auto_update.sh    매일 자동 수집 스크립트 (launchd가 실행, 경로 �
 install_launchd.sh                LaunchAgent 설치 (경로 자동 치환)
 com.chatlog.daily.plist.template   LaunchAgent 템플릿
 Dockerfile · docker-compose.yml · docker-entrypoint.sh   ollama+앱 한 번에
-tests/            pytest 단위 테스트 114개 (Ollama 불필요)
+tests/            pytest 단위 테스트 121개 (Ollama 불필요)
 eval/qa.jsonl     평가용 라벨 질문 세트
 examples/         로그 포맷 예시 (평가 데이터 겸용)
 pyproject.toml    의존성 · pytest/ruff/mypy 설정
