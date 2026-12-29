@@ -18,11 +18,16 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import functools
 import glob
 import hashlib
 import json
 import os
+import socket
 import sys
+import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 
@@ -47,6 +52,8 @@ CHUNK_OVERLAP = 150     # 청크 간 겹침(문자) — 문맥 단절 방지
 TOP_K = 6               # 검색 시 가져올 청크 수
 MIN_SIM = 0.45          # 이 (벡터) 유사도 미만 청크는 버림 — 무관한 기록의 오염 방지
 VEC_WEIGHT = 0.5        # 하이브리드 가중치 α: 1=순수 벡터, 0=순수 BM25, 0.5=반반
+RETRIES = 8             # Ollama 일시 오류(연결 끊김·HTTP 5xx) 재시도 상한 — 대기 합계 약 21초
+CHECKPOINT_EVERY = 500  # ingest 중 새 임베딩을 이만큼 모을 때마다 중간 저장
 
 
 # ── Ollama 호출 (stdlib 만 사용) ────────────────────────────────────
@@ -54,20 +61,54 @@ class OllamaError(RuntimeError):
     """Ollama 서버에 닿지 못하거나 응답이 비정상일 때. (CLI는 메시지 출력 후 종료, 서버는 503)"""
 
 
+_RETRIED = {"n": 0}
+
+
+@functools.lru_cache(maxsize=1)
+def _base_url() -> str:
+    """OLLAMA_URL 이 localhost 면 실제로 접속되는 주소를 한 번만 찾아 재사용한다.
+    Windows 는 ::1 부터 시도해서, Ollama 가 127.0.0.1 에만 떠 있으면 연결마다 2초씩 잃는다."""
+    url = urllib.parse.urlsplit(OLLAMA_URL)
+    if url.hostname != "localhost" or not url.port:
+        return OLLAMA_URL
+    with socket.create_connection((url.hostname, url.port), timeout=300) as s:
+        ip = s.getpeername()[0]
+    host = f"[{ip}]" if ":" in ip else ip
+    return url._replace(netloc=f"{host}:{url.port}").geturl()
+
+
+def _is_transient(e: OSError) -> bool:
+    """다시 시도할 만한 오류인가. 서버가 꺼져 있음(연결 거부)·시간 초과·4xx 는 바로 알린다."""
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code >= 500
+    cause = getattr(e, "reason", e)
+    return (isinstance(cause, OSError)
+            and not isinstance(cause, (ConnectionRefusedError, TimeoutError, socket.gaierror)))
+
+
 def _request(path: str, payload: dict) -> urllib.request.Request:
     return urllib.request.Request(
-        OLLAMA_URL + path,
+        (_base_url() if os.name == "nt" else OLLAMA_URL) + path,
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
 
 
 def _post(path: str, payload: dict) -> dict:
-    try:
-        with urllib.request.urlopen(_request(path, payload), timeout=300) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.URLError as e:
-        raise OllamaError(f"Ollama 연결 실패 ({OLLAMA_URL}). 'ollama serve' 가 떠 있나요? — {e}")
+    attempt = 0
+    while True:
+        try:
+            with urllib.request.urlopen(_request(path, payload), timeout=300) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except OSError as e:                     # URLError·HTTPError·연결 끊김이 모두 OSError
+            if not isinstance(e, urllib.error.HTTPError):
+                _base_url.cache_clear()          # 서버가 다른 주소로 다시 떴을 수 있다
+            if attempt == RETRIES or not _is_transient(e):
+                raise OllamaError(
+                    f"Ollama 연결 실패 ({OLLAMA_URL}). 'ollama serve' 가 떠 있나요? — {e}")
+        time.sleep(min(0.2 * 2 ** attempt, 5))
+        attempt += 1
+        _RETRIED["n"] += 1
 
 
 def embed(text: str) -> np.ndarray:
@@ -96,7 +137,7 @@ def generate_stream(prompt: str) -> Iterator[str]:
                     yield obj["response"]
                 if obj.get("done"):
                     break
-    except urllib.error.URLError as e:
+    except OSError as e:
         raise OllamaError(f"Ollama 연결 실패 ({OLLAMA_URL}) — {e}")
 
 
@@ -188,6 +229,25 @@ def _load_cache() -> dict:
     return {_hash(m["text"]): old[i] for i, m in enumerate(metas)}
 
 
+def _partial_path() -> str:
+    """ingest 중간 저장 파일. 검색용 인덱스와 분리해, 끊겨도 기존 인덱스는 그대로 쓸 수 있다."""
+    return os.path.splitext(INDEX_NPZ)[0] + ".partial.npz"      # index.partial.npz
+
+
+def _save_partial(fresh: dict) -> None:
+    tmp = _partial_path().replace(".npz", "-tmp.npz")
+    np.savez(tmp, hashes=np.array(list(fresh)), embeddings=np.vstack(list(fresh.values())))
+    os.replace(tmp, _partial_path())             # 쓰다가 끊겨도 직전 저장본이 남는다
+
+
+def _load_partial() -> dict:
+    """지난 ingest 가 끊겼다면 그때까지의 {청크 해시: 벡터}."""
+    if not os.path.exists(_partial_path()):
+        return {}
+    with np.load(_partial_path()) as z:
+        return dict(zip(z["hashes"].tolist(), z["embeddings"]))
+
+
 def _hash(text: str) -> str:
     return hashlib.sha1(text.encode("utf-8")).hexdigest()
 
@@ -197,7 +257,9 @@ def cmd_ingest(_args) -> None:
     if not pairs:
         sys.exit(f"[오류] {LOG_DIR} 에 *.jsonl 로그도, 결론 메모도 없습니다.")
 
-    cache = _load_cache()
+    _RETRIED["n"] = 0
+    fresh = _load_partial()                      # 중간 저장본에서 이어서 한다
+    cache = {**_load_cache(), **fresh}
     vectors, metas = [], []
     reused = embedded = duplicates = 0
     seen: set[str] = set()
@@ -213,6 +275,9 @@ def cmd_ingest(_args) -> None:
         else:                                    # 새로/바뀐 청크만 임베딩
             vectors.append(embed(chunk))
             embedded += 1
+            fresh[h] = vectors[-1]
+            if embedded % CHECKPOINT_EVERY == 0:
+                _save_partial(fresh)
         metas.append(meta)
 
     nfiles = len({m["file"] for m in metas})
@@ -221,6 +286,10 @@ def cmd_ingest(_args) -> None:
     np.savez(INDEX_NPZ, embeddings=mat)
     with open(INDEX_META, "w", encoding="utf-8") as f:
         json.dump(metas, f, ensure_ascii=False)
+    if os.path.exists(_partial_path()):
+        os.remove(_partial_path())
+    if _RETRIED["n"]:
+        print(f"  Ollama 일시 오류 재시도: {_RETRIED['n']}회")
     print(f"\n인덱스 생성 완료: {len(metas)} 청크 "
           f"(신규 임베딩 {embedded}, 재사용 {reused}, 중복 제거 {duplicates}), 차원 {mat.shape[1]}")
 
