@@ -28,9 +28,10 @@ $ rag.py ask "작년에 그 캐시 TTL 왜 24시간으로 잡았더라?"
 - **결론 메모** — 찾아낸 답과 출처 링크를 `notes/notes.jsonl` 한 파일에 남기고, 검색에서 원문보다 먼저 띄운다.
   Notion·Confluence 대신 저장소 안의 백업 파일 하나가 기준이다.
 - **비밀값 마스킹** — import·메모 저장 때 토큰·키·비밀번호·복구 코드를 `[REDACTED:종류]` 로 지운다.
+- **개인정보 마스킹** — import 때 전화번호·이메일·주민등록번호·카드번호·계좌번호를 `[전화번호]` 같은 표시로 바꾼다.
 - **웹 UI + API** — FastAPI, 답변이 실시간으로 타이핑되는 스트리밍.
 - **측정되는 품질** — `eval.py` 로 recall@k / MRR, `--sweep` 으로 벡터/하이브리드/BM25 비교.
-- **지켜지는 코드** — pytest 50개 + ruff + mypy, GitHub Actions CI.
+- **지켜지는 코드** — pytest 103개 + ruff + mypy, GitHub Actions CI.
 
 ---
 
@@ -101,6 +102,7 @@ python3 -m venv .venv               # homebrew python은 PEP668로 전역설치 
 도구 호출·결과 같은 노이즈는 버리고 사람·AI 텍스트만 추출한다.
 `topic`은 세션의 작업 디렉토리 이름으로 자동 분류되고, 파일명은 세션 id 기준이라 **다시 돌려도 중복이 안 쌓인다(멱등)**.
 저장 직전에 토큰·키·비밀번호는 자동으로 마스킹된다(`--no-redact` 로 끌 수 있다. 아래 "개인정보 / 보안").
+전화번호·이메일·주민등록번호·카드번호·계좌번호도 가린다(`--no-mask-personal` 로 끌 수 있다).
 
 ### 2. 인덱스 생성/갱신 (증분)
 
@@ -270,7 +272,7 @@ launchctl bootout gui/$(id -u)/com.chatlog.daily
 ```bash
 .venv/bin/pip install -e ".[dev]"   # pytest, ruff, mypy, fastapi, httpx
 
-pytest          # 단위 테스트 50개 (Ollama 불필요 — 임베딩/생성을 가짜로 주입)
+pytest          # 단위 테스트 103개 (Ollama 불필요 — 임베딩/생성을 가짜로 주입)
 ruff check .    # 린트
 mypy .          # 핵심 로직(rag.py, bm25.py) 타입 체크
 ```
@@ -352,6 +354,21 @@ BM25                  1.00      1.00      1.00   1.000
 이미 받은 로그는 `import_logs.py` 를 다시 돌리면(멱등) 마스킹된 내용으로 덮어쓰고, `rag.py ingest` 가 인덱스를 갱신한다.
 마스킹은 사후 방어다. 토큰이 노출됐다면 **폐기·재발급이 먼저**다.
 
+**개인정보 마스킹(`redact.py` 의 `mask_personal`)** — `import_logs.py` 는 아래도 저장 직전에 바꾼다.
+비밀값과 따로 `--no-mask-personal` 로 끈다. 몇 건을 가렸는지 종류별로 출력하고, 가린 값은 어디에도 남기지 않는다.
+
+| 표시 | 대상 | 오탐을 줄이는 조건 |
+|---|---|---|
+| `[전화번호]` | 휴대전화·지역번호·070·050x, 하이픈 유무, `+82` 꼴 | 앞뒤에 영숫자가 붙어 있으면 제외. 대표번호(15xx 등)와 080 은 가리지 않음 |
+| `[이메일]` | 이메일 주소 | `noreply@*`, `*@example.com`, `git@*` 등은 남김. `CHATLOG_EMAIL_ALLOW="*@mycompany.com,help@*"` 로 추가 |
+| `[주민등록번호]` | 주민·외국인등록번호 | 앞 6자리가 실제 날짜일 때만. 붙여 쓴 13자리는 검증 숫자도 맞아야 함 |
+| `[카드번호]` | 13~19자리 카드번호 | 카드사 번호대와 Luhn 검사를 모두 통과할 때만. 17자리 이상은 유니온페이만 |
+| `[계좌번호]` | 은행 계좌번호 10~14자리 | 은행 이름이나 "계좌" 바로 옆에 있을 때만. 날짜로 시작하는 번호와 타임스탬프는 제외 |
+
+가리지 못하는 것: **사람 이름, 주소, 은행 이름 없이 적힌 계좌번호, 외국 전화번호**, 그리고 하이픈 없이 붙여 쓴 번호 중 검증 숫자가
+맞지 않는 것(2020년 10월 이후 발급된 주민등록번호, 외국인등록번호). 결론 메모(`notes.py`)에는 비밀값 마스킹만 적용된다.
+이 기능이 없던 때 받은 로그가 있으면 `logs/*.jsonl` 을 비우고 다시 가져온 뒤 `rag.py ingest` 를 돌린다.
+
 ---
 
 ## 파일 구성
@@ -360,7 +377,7 @@ BM25                  1.00      1.00      1.00   1.000
 rag.py            ingest(인덱스) · search(하이브리드 검색) · ask(질문)
 bm25.py           경량 BM25 어휘 검색 (의존성 없음)
 notes.py          결론 메모(notes/notes.jsonl) add · list · export — ingest 가 메모도 인덱싱
-redact.py         비밀값 마스킹 (import·메모 저장 시 자동 적용)
+redact.py         비밀값 마스킹 (import·메모 저장 시), 개인정보 마스킹 (import 시)
 server.py         FastAPI 웹 서버 (스트리밍 UI + JSON API)
 mcp_server.py     MCP 서버 (Claude Code/Desktop 에 붙이는 도구 5종)
 setup.sh          새 PC 한 방 설치 (모델·venv·인덱싱·MCP 등록, 경로 자동 인식)
@@ -371,7 +388,7 @@ auto_update.sh    매일 자동 수집 스크립트 (launchd가 실행, 경로 �
 install_launchd.sh                LaunchAgent 설치 (경로 자동 치환)
 com.chatlog.daily.plist.template   LaunchAgent 템플릿
 Dockerfile · docker-compose.yml · docker-entrypoint.sh   ollama+앱 한 번에
-tests/            pytest 단위 테스트 50개 (Ollama 불필요)
+tests/            pytest 단위 테스트 103개 (Ollama 불필요)
 eval/qa.jsonl     평가용 라벨 질문 세트
 examples/         로그 포맷 예시 (평가 데이터 겸용)
 pyproject.toml    의존성 · pytest/ruff/mypy 설정

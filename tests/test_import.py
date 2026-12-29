@@ -168,6 +168,31 @@ def test_claude_export_import(tmp_path, monkeypatch):
     assert recs[0]["date"] == "2025-01-15"
 
 
+def test_claude_code_import_masks_personal_data(tmp_path, monkeypatch, capsys):
+    import import_logs as il
+    src = tmp_path / "src"
+    src.mkdir()
+    _write_lines(src / "s1.jsonl", [
+        {"type": "user", "timestamp": "2025-05-01T09:00:00Z", "cwd": "/Users/x/payflow",
+         "message": {"role": "user", "content": "010-1234-5678 로 연락 줘"}},     # 제목이 없는 세션
+        {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "메일은 hong@shop.test 입니다"}]}},
+    ])
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    monkeypatch.setattr(il, "LOG_DIR", str(logs))
+    il._PERSONAL.clear()
+    il.import_claude_code(str(src), None)
+    out = next(logs.iterdir())
+    text = out.read_text(encoding="utf-8")
+    assert "[전화번호] 로 연락 줘" in text and "[이메일]" in text
+    assert "1234" not in text and "1234" not in out.name     # 첫 문장으로 만든 파일명도 가린다
+    assert il._PERSONAL == {"전화번호": 1, "이메일": 1}
+
+    il.import_claude_code(str(src), None, do_personal=False)
+    assert any("010-1234-5678" in p.read_text(encoding="utf-8") for p in logs.iterdir())
+
+
 def test_claude_code_import_redacts_secrets_by_default(tmp_path, monkeypatch):
     import import_logs as il
     src = tmp_path / "src"
