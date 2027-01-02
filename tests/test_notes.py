@@ -36,6 +36,35 @@ def test_add_note_redacts_secrets(notes_env):
     assert rec["redacted"] == 1                           # 본문 기준 건수(출처는 별도 마스킹)
 
 
+def test_add_note_masks_personal_data_in_every_field(notes_env):
+    notes = notes_env                                     # 번호·주소는 모두 지어낸 예시
+    rec = notes.add_note("거래처 010-1234-5678", "국민은행 123456-78-901234, 메일 hong@shop.test",
+                         sources=["mailto:hong@shop.test", "https://x.test/pages/1234567890"],
+                         topic="hong@shop.test", tags=["010-1234-5678", "연락처"])
+    assert rec["title"] == "거래처 [전화번호]"
+    assert rec["text"] == "국민은행 [계좌번호], 메일 [이메일]"
+    assert rec["sources"] == ["mailto:[이메일]", "https://x.test/pages/1234567890"]  # 링크는 그대로
+    assert rec["topic"] == "[이메일]" and rec["tags"] == ["[전화번호]", "연락처"]
+    assert rec["masked"] == {"이메일": 3, "전화번호": 2, "계좌번호": 1} and rec["redacted"] == 0
+    with open(notes.NOTES_FILE, encoding="utf-8") as f:
+        saved = f.read()
+    assert not any(s in saved for s in ("010-1234", "123456-78", "hong@"))
+
+
+def test_cli_add_reports_personal_masking_and_can_turn_it_off(notes_env, monkeypatch, capsys):
+    notes = notes_env
+    argv = ["notes.py", "add", "거래처", "010-1234-5678, password: hunter2secret"]
+    monkeypatch.setattr("sys.argv", argv)
+    notes.main()
+    assert "개인정보 마스킹: 전화번호 1건" in capsys.readouterr().out
+    monkeypatch.setattr("sys.argv", [*argv, "--no-mask-personal"])
+    notes.main()
+    assert "개인정보 마스킹" not in capsys.readouterr().out
+    assert [n["text"] for n in notes.load_notes()] == [
+        "[전화번호], password: [REDACTED:secret]",
+        "010-1234-5678, password: [REDACTED:secret]"]     # 비밀값은 꺼도 가린다
+
+
 def test_list_notes_newest_first_with_filters(notes_env):
     notes = notes_env
     notes.add_note("a", "1", topic="x", date="2026-01-01")

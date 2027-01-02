@@ -16,7 +16,7 @@ ingest 때 메모 하나가 청크 하나로 인덱스에 들어가고, 검색�
   python3 rag.py ingest              # 메모를 인덱스에 반영
 
 MCP 에서는 save_note / list_notes 도구가 같은 파일을 쓴다(저장 즉시 인덱스 갱신).
-저장 전에 비밀값(토큰·키)은 redact.py 가 마스킹한다.
+저장 전에 비밀값(토큰·키)과 개인정보(전화번호·이메일 등)는 redact.py 가 마스킹한다.
 """
 from __future__ import annotations
 
@@ -25,9 +25,10 @@ import datetime
 import hashlib
 import json
 import os
+from collections import Counter
 from collections.abc import Iterable, Iterator
 
-from redact import redact_text
+from redact import mask_personal, redact_text
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NOTES_DIR = os.path.join(HERE, "notes")
@@ -42,31 +43,50 @@ def _clean_list(items: Iterable[str] | None) -> list[str]:
 
 def add_note(title: str, text: str, sources: Iterable[str] | None = None, topic: str | None = None,
              tags: Iterable[str] | None = None, date: str | None = None,
-             notes_file: str | None = None) -> dict:
-    """결론 메모 한 건을 파일 끝에 붙인다. 반환: 저장된 레코드(비밀값은 마스킹된 상태)."""
+             notes_file: str | None = None, do_personal: bool = True) -> dict:
+    """결론 메모 한 건을 파일 끝에 붙인다. 반환: 저장된 레코드(비밀값·개인정보는 마스킹된 상태).
+    메모는 원본이 따로 없어 가린 값을 되살릴 수 없다. 꼭 남겨야 하면 do_personal=False."""
     title, text = title.strip(), text.strip()
     if not title or not text:
         raise ValueError("제목과 결론 본문은 비울 수 없습니다.")
     now = datetime.datetime.now()
+    personal: Counter[str] = Counter()           # 모든 칸에서 가린 개인정보의 종류별 건수
+
+    def mask(s: str) -> str:
+        if not do_personal:
+            return s
+        s, found = mask_personal(s)
+        personal.update(found)
+        return s
+
     title, n_title = redact_text(title)
     text, n_text = redact_text(text)
-    cleaned_sources = [redact_text(s)[0] for s in _clean_list(sources)]
+    title, text = mask(title), mask(text)
+    topic = mask((topic or "").strip()) or "note"
+    cleaned_sources = [mask(redact_text(s)[0]) for s in _clean_list(sources)]
+    cleaned_tags = [mask(t) for t in _clean_list(tags)]
     rec = {
         "id": hashlib.sha1(f"{now.isoformat()}|{title}|{text}".encode("utf-8")).hexdigest()[:12],
         "date": date or now.date().isoformat(),
         "title": title,
-        "topic": (topic or "note").strip() or "note",
+        "topic": topic,
         "text": text,
         "sources": cleaned_sources,
-        "tags": _clean_list(tags),
+        "tags": cleaned_tags,
         "created_at": now.isoformat(timespec="seconds"),
         "redacted": n_title + n_text,
+        "masked": dict(personal.most_common()),
     }
     path = notes_file or NOTES_FILE
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     return rec
+
+
+def masked_kinds(rec: dict) -> str:
+    """저장하며 가린 개인정보를 '전화번호 2건, 이메일 1건' 꼴로. 없으면 ''."""
+    return ", ".join(f"{kind} {n}건" for kind, n in rec["masked"].items())
 
 
 def load_notes(notes_file: str | None = None) -> list[dict]:
@@ -146,6 +166,8 @@ def main() -> None:
     a.add_argument("--topic", help="주제(검색 --topic 필터와 같은 축). 기본 note")
     a.add_argument("--tag", action="append", default=[], help="태그(여러 번 가능)")
     a.add_argument("--date", help="메모 날짜 YYYY-MM-DD (기본 오늘)")
+    a.add_argument("--no-mask-personal", action="store_true",
+                   help="개인정보(전화·이메일·주민·카드·계좌번호) 마스킹 끄기 (기본은 켜짐)")
     ls = sub.add_parser("list", help="메모 목록(최신순)")
     ls.add_argument("--topic")
     ls.add_argument("--since")
@@ -157,9 +179,11 @@ def main() -> None:
 
     if args.cmd == "add":
         rec = add_note(args.title, args.text, sources=args.source, topic=args.topic,
-                       tags=args.tag, date=args.date)
+                       tags=args.tag, date=args.date, do_personal=not args.no_mask_personal)
         masked = f" (비밀값 {rec['redacted']}건 마스킹)" if rec["redacted"] else ""
         print(f"  ✓ [{rec['date']}] {rec['title']} → {os.path.relpath(NOTES_FILE, HERE)}{masked}")
+        if kinds := masked_kinds(rec):
+            print(f"  개인정보 마스킹: {kinds} → [종류] 로 대체 (끄려면 --no-mask-personal)")
         print("  인덱스 반영:  python3 rag.py ingest")
     elif args.cmd == "list":
         items = list_notes(args.topic, args.since, args.until, args.limit)

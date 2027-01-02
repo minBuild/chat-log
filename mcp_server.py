@@ -117,7 +117,7 @@ def save_note(title: str, text: str, sources: list[str] | None = None,
 
     긴 원문을 다시 뒤지지 않게, 질문에 답이 나온 시점에 "결론 + 출처 링크"를 남길 때 사용한다.
     이후 search_chatlog 에서 이 메모가 원문 기록보다 앞에 온다.
-    저장 전에 토큰·키 같은 비밀값은 마스킹된다.
+    저장 전에 토큰·키 같은 비밀값과 전화번호·이메일 같은 개인정보는 마스킹된다.
 
     Args:
         title: 한 줄 제목 (예: "11번가 Open API 키 발급 경로")
@@ -141,6 +141,8 @@ def save_note(title: str, text: str, sources: list[str] | None = None,
         status = ("저장은 됐지만 인덱스 갱신은 실패했습니다. "
                   f"Ollama 를 띄운 뒤 reload_chatlog 를 호출하세요 ({e})")
     masked = f", 비밀값 {rec['redacted']}건 마스킹" if rec.get("redacted") else ""
+    if kinds := notes.masked_kinds(rec):
+        masked += f", 개인정보 마스킹: {kinds}"
     return f"결론 메모 저장: [{rec['date']}] {rec['title']} (id {rec['id']}{masked}). {status}"
 
 
